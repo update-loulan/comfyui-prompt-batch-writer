@@ -24,7 +24,7 @@ export function createState() {
     rows: [],
     selection: {
       mode: "all", start: 1, end: 1, manualIds: [],
-      randomCount: 1, sampleSeed: "0", shuffle: false, shuffleSeed: "0",
+      randomCount: 1, sampleSeed: "0", shuffle: false, shuffleSeed: "0", skipCompleted: false,
     },
   };
 }
@@ -64,6 +64,7 @@ export function normalizeState(raw) {
     manualIds: Array.isArray(s.manualIds) ? [...new Set(s.manualIds.filter(id => ids.has(id)))] : [],
     randomCount: integer(s.randomCount, 1, 0), sampleSeed: String(s.sampleSeed ?? "0"),
     shuffle: s.shuffle === true, shuffleSeed: String(s.shuffleSeed ?? "0"),
+    skipCompleted: s.skipCompleted === true,
   };
   return state;
 }
@@ -147,7 +148,8 @@ function* csvRecords(text) {
       closed = false;
     } else if (closed) {
       if (ch !== " " && ch !== "\t") throw new Error(`Unexpected text after CSV quote at line ${line}`);
-    } else if (ch === '"' && field === "") {
+    } else if (ch === '"' && /^[ \t]*$/.test(field)) {
+      field = "";
       quoted = true;
     } else {
       field += ch;
@@ -158,6 +160,36 @@ function* csvRecords(text) {
     fields.push(field);
     yield { fields, start };
   }
+}
+
+function jsonPrompt(item, number) {
+  if (typeof item === "string") return item;
+  if (item && typeof item === "object" && !Array.isArray(item)) {
+    // Keep the full composition even if a structured caption also has a text field.
+    const structured = "high_level_description" in item || "compositional_deconstruction" in item
+      || "style_description" in item;
+    if (!structured && textFields.some(key => typeof item[key] === "string")) return promptText(item);
+    const hasText = value => typeof value === "string" ? !!value.trim()
+      : value && typeof value === "object" && Object.values(value).some(hasText);
+    if (hasText(item)) return JSON.stringify(item);
+  }
+  throw new Error("Expected prompt text or a structured object at row " + number);
+}
+
+// Keep canonical structured captions as objects. Quote ordinary prompts, trigger
+// prefixes and multiline input so a round trip reproduces the exact STRING.
+export function exportJsonLines(rows, trigger = "") {
+  const lines = rows.map(row => {
+    const text = trigger ? trigger + "\n" + row.text : row.text;
+    if (text.startsWith("{")) {
+      try {
+        const object = JSON.parse(text);
+        if (jsonPrompt(object, 1) === text && object.enabled !== false) return text;
+      } catch { /* a literal prompt can start with a brace */ }
+    }
+    return JSON.stringify(text);
+  });
+  return lines.length ? lines.join("\n") + "\n" : "";
 }
 
 export function parseText(input, filename, { lines = false } = {}) {
@@ -190,10 +222,18 @@ export function parseText(input, filename, { lines = false } = {}) {
     }
   } else if (extension === "json") {
     const data = JSON.parse(text);
-    let items = Array.isArray(data) ? data : data?.prompts ?? data?.rows;
-    if (typeof data === "string" || textFields.some(key => typeof data?.[key] === "string")) items ??= [data];
-    if (!Array.isArray(items)) throw new Error("Expected a prompt string, object or array");
-    items.forEach((item, i) => add(promptText(item), i + 1, item?.enabled ?? data?.enabled?.[i]));
+    const items = Array.isArray(data) ? data : data?.prompts ?? data?.rows ?? [data];
+    if (!Array.isArray(items)) throw new Error("Expected a prompt array in prompts or rows");
+    items.forEach((item, i) => add(jsonPrompt(item, i + 1), i + 1, item?.enabled ?? data?.enabled?.[i]));
+  } else if (extension === "jsonl") {
+    text.split(/\r\n|\r|\n/).forEach((line, index) => {
+      if (!line.trim()) return;
+      const number = index + 1;
+      let item;
+      try { item = JSON.parse(line); }
+      catch { throw new Error("Invalid JSONL at line " + number); }
+      add(jsonPrompt(item, number), number, item?.enabled);
+    });
   } else if (extension === "txt") {
     if (lines) {
       text.split(/\r\n|\r|\n/).forEach((line, i) => add(line, i + 1));
@@ -206,16 +246,34 @@ export function parseText(input, filename, { lines = false } = {}) {
   return { rows, skipped };
 }
 
+async function decodeFile(file) {
+  if (!file.arrayBuffer) return file.text();
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const decode = encoding => new TextDecoder(encoding, { fatal: true }).decode(bytes);
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return decode("utf-16le");
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return decode("utf-16be");
+  if (bytes.includes(0)) throw new Error("Binary data or missing UTF-16 BOM");
+  try { return decode("utf-8"); }
+  catch {
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) throw new Error("Invalid UTF-8");
+    try { return decode("gb18030"); }
+    catch { throw new Error("Unable to decode file as UTF-8 or GBK"); }
+  }
+}
+
 export async function readFiles(files, options) {
   const supported = Array.from(files, file => ({ file, source: file.webkitRelativePath || file.name }))
-    .filter(({ source }) => /\.(txt|csv|json)$/i.test(source))
+    .filter(({ source }) => /\.(txt|csv|json|jsonl)$/i.test(source))
     .sort((a, b) => fileOrder.compare(a.source, b.source) ||
       (a.source < b.source ? -1 : a.source > b.source ? 1 : 0));
   const rows = [], errors = [];
+  if (!supported.length && files.length) {
+    errors.push({ source: files[0].name, message: "Expected TXT, CSV, JSON or JSONL files" });
+  }
   let skipped = 0;
   for (const { file, source } of supported) {
     try {
-      const result = parseText(await file.text(), source, options);
+      const result = parseText(await decodeFile(file), source, options);
       for (const row of result.rows) rows.push(row);
       skipped += result.skipped;
     } catch (error) {

@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-prompt-batch-writer"
 description = "Import, search and select prompts from a paginated library. Queue all rows, a range, checked rows or a seeded random sample in ComfyUI."
-version = "0.2.0"
+version = "0.3.0"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

@@ -2,7 +2,7 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import {
   createState, normalizeState, makeRow, selectRows, readFiles, parseText,
-  migrateLegacy, fromPreset, toPreset,
+  migrateLegacy, fromPreset, toPreset, exportJsonLines,
 } from "./library.js";
 import { installBatchQueue } from "./queue.js";
 
@@ -119,6 +119,7 @@ function buildEditor(node) {
   let page = 0;
   let query = "";
   let selected = [];
+  let skipped = 0;
   let filtered = [];
   let previewOpen = false;
   let paste = "";
@@ -129,7 +130,8 @@ function buildEditor(node) {
   let importToken = 0;
   let presetDraft = "";
   let errorText = "";
-  let queueState = null;
+  let activeBatchId;
+  let newestBatchId;
 
   const root = element("div", "loulan-editor");
   const head = element("div", "ll-head");
@@ -139,6 +141,12 @@ function buildEditor(node) {
   const body = element("section", "ll-body");
   const note = element("output", "ll-note");
   const status = control(element("footer", "ll-status"), "status");
+  const batchPicker = select("batch", [], "", id => { activeBatchId = id; renderStatus(); });
+  const batchBar = line(batchPicker);
+  const batchStats = element("div", "ll-batch-stats");
+  const batchActions = line();
+  const batchMessage = element("small");
+  status.append(batchBar, batchStats, batchActions, batchMessage);
   root.append(head, options, summary, tabs, body, note, status);
   root.addEventListener("keydown", event => event.stopPropagation());
   root.addEventListener("pointerdown", event => event.stopPropagation());
@@ -156,7 +164,7 @@ function buildEditor(node) {
   // Let the graph's history capture committed fields even when their change
   // handler rebuilds the current tab, removing the control from the document.
   const workflowFields = new Set(["language", "trigger", "selection-mode", "range-start", "range-end",
-    "random-count", "sample-seed", "shuffle", "shuffle-seed", "checked", "enabled", "text", "preset", "preset-enabled"]);
+    "random-count", "sample-seed", "shuffle", "shuffle-seed", "skip-completed", "checked", "enabled", "text", "preset", "preset-enabled"]);
   root.addEventListener("change", event => {
     if (!workflowFields.has(event.target.dataset.role)) return;
     const graph = node.graph;
@@ -180,7 +188,9 @@ function buildEditor(node) {
   }
 
   function refreshSelection() {
-    selected = selectRows(state());
+    const rows = selectRows(state());
+    selected = queue?.filterSelection(node, state(), rows) ?? rows;
+    skipped = rows.length - selected.length;
     if (carrier) {
       const text = selected[0]?.text ?? "";
       const value = text && state().trigger ? state().trigger + "\n" + text : text;
@@ -240,19 +250,43 @@ function buildEditor(node) {
     })));
     if (s.shuffle) fields.push(label(tr("排序种子", "Shuffle seed"),
       input("text", "shuffle-seed", s.shuffleSeed, v => setOption("shuffleSeed", v))));
+    const deduplicate = label(tr("跳过已生成和重复项", "Skip completed and duplicate prompts"),
+      input("checkbox", "skip-completed", s.skipCompleted, v => setOption("skipCompleted", v)));
+    deduplicate.title = tr("按当前工作流中此节点的成功记录，匹配包含触发词的完整提示词。批次数仍然有效。",
+      "Compare the full text including the trigger with this node’s completed prompts in this workflow. Batch repeats still apply.");
+    fields.push(deduplicate);
     options.replaceChildren(...fields);
+  }
+
+  function downloadSelection() {
+    if (!selected.length) return;
+    const data = exportJsonLines(selected, state().trigger);
+    const link = element("a");
+    link.href = URL.createObjectURL(new Blob([data], { type: "application/x-ndjson;charset=utf-8" }));
+    link.download = "loulan-prompts-" + selected.length + "-" + Date.now() + ".jsonl";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    const count = tr("已导出 " + selected.length + " 条提示词", "Exported " + selected.length + " prompts");
+    feedback(count + (state().trigger ? tr("，包含全局触发词。", " including the trigger.") : ""));
   }
 
   function renderSummary() {
     const times = Math.max(1, Number(app.extensionManager?.queueSettings?.batchCount ?? app.ui?.batchCount) || 1);
     const text = tr(`已选 ${selected.length} 条 × ${times} 批 = ${selected.length * times} 个任务`,
       `${selected.length} selected × ${times} repeats = ${selected.length * times} jobs`);
-    const toggle = button(text + (previewOpen ? " ▴" : " ▾"), "preview-toggle", () => {
+    const skippedText = skipped ? tr(" · 已跳过 " + skipped + " 条", " · " + skipped + " skipped") : "";
+    const toggle = button(text + skippedText + (previewOpen ? " ▴" : " ▾"), "preview-toggle", () => {
       previewOpen = !previewOpen;
       renderSummary();
     });
     toggle.setAttribute("aria-expanded", String(previewOpen));
-    summary.replaceChildren(toggle);
+    const download = button(tr("导出所选", "Export selection"), "export", downloadSelection);
+    download.disabled = !selected.length;
+    download.title = tr("按当前顺序导出 JSONL，包含全局触发词，批次数不重复展开。",
+      "Download JSONL in selection order with the global trigger, one entry per prompt before repeats.");
+    summary.replaceChildren(line(toggle, download));
     if (previewOpen && selected.length) {
       const list = element("ol", "ll-preview");
       for (const row of selected.slice(0, 5)) {
@@ -425,7 +459,7 @@ function buildEditor(node) {
       const file = control(element("input"), role);
       file.type = "file";
       file.multiple = true;
-      file.accept = ".txt,.csv,.json";
+      file.accept = ".txt,.csv,.json,.jsonl";
       if (folder) file.webkitdirectory = true;
       file.hidden = true;
       file.addEventListener("change", async () => {
@@ -459,7 +493,7 @@ function buildEditor(node) {
       drawStaged();
     })));
     const pasteBox = control(element("textarea", "ll-paste"), "paste");
-    pasteBox.placeholder = tr("在此粘贴 TXT、CSV 或 JSON 提示词", "Paste TXT, CSV or JSON prompts here");
+    pasteBox.placeholder = tr("在此粘贴 TXT、CSV、JSON 或 JSONL 提示词", "Paste TXT, CSV, JSON or JSONL prompts here");
     pasteBox.value = paste;
     function invalidate() {
       importToken++;
@@ -468,7 +502,7 @@ function buildEditor(node) {
       feedback("");
     }
     pasteBox.addEventListener("input", () => { paste = pasteBox.value; invalidate(); });
-    const fmt = select("format", [["txt", "TXT"], ["csv", "CSV"], ["json", "JSON"]], format, value => {
+    const fmt = select("format", [["txt", "TXT"], ["csv", "CSV"], ["json", "JSON"], ["jsonl", "JSONL"]], format, value => {
       format = value;
       invalidate();
       renderImport();
@@ -557,27 +591,84 @@ function buildEditor(node) {
     body.append(line(picker, apply), line(name, save), line(folder, reload));
   }
 
+  const clearHistory = button("", "clear-history", async () => {
+    if (!confirm(tr("清除此节点已结束批次的记录和去重历史？已生成的图片会保留。",
+      "Clear this node’s finished batches and deduplication history? Generated images will be kept."))) return;
+    try {
+      await queue.clearHistory(node);
+      refreshSelection();
+      renderStatus();
+    } catch (error) { feedback(error.message); }
+  });
+  batchBar.append(clearHistory);
+
   function renderStatus() {
-    status.replaceChildren();
-    const s = queueState;
-    if (!s) { status.hidden = true; return; }
-    status.hidden = false;
+    const batches = queue?.listBatches(node) ?? [];
+    const latest = batches[0]?.id;
+    if (latest !== newestBatchId || !batches.some(batch => batch.id === activeBatchId)) {
+      newestBatchId = activeBatchId = latest;
+    }
+    const s = batches.find(batch => batch.id === activeBatchId);
+    status.hidden = !s;
+    if (!s) return;
     const phases = {
-      feeding: tr("正在提交", "Submitting"), paused: tr("已暂停提交", "Submission paused"), failed: tr("批处理出错", "Batch error"),
-      submitted: tr("已全部提交", "All jobs submitted"), done: tr("批处理结束", "Batch finished"), cancelled: tr("已停止提交", "Submission stopped"),
+      feeding: tr("正在提交", "Submitting"), paused: tr("已暂停", "Paused"), failed: tr("批处理出错", "Batch error"),
+      submitted: tr("已全部提交", "All jobs submitted"), done: tr("已完成", "Finished"), cancelled: tr("已停止", "Stopped"),
     };
-    status.append(element("strong", "", phases[s.phase] || s.phase), element("span", "",
-      tr(`已提交 ${s.submitted}/${s.total} · 等待 ${s.queued} · 运行 ${s.running} · 完成 ${s.completed} · 失败 ${s.failed}`,
-        `Submitted ${s.submitted}/${s.total} · queued ${s.queued} · running ${s.running} · completed ${s.completed} · failed ${s.failed}`)));
-    if (s.unknown > 0) status.append(element("span", "", tr(`待核对 ${s.unknown}`, `Untracked ${s.unknown}`)));
-    if (s.attempts > s.submitted) status.append(element("span", "", tr(`含重试共提交 ${s.attempts} 次`, `${s.attempts} attempts including retries`)));
-    const actions = line();
-    if (s.phase === "feeding") actions.append(button(tr("暂停提交", "Pause submission"), "pause", () => queue.pause(node)));
-    if (s.phase === "paused") actions.append(button(tr("继续提交", "Resume submission"), "resume", () => queue.resume(node)));
-    if (s.canRetry) actions.append(button(tr("重试", "Retry"), "retry", () => queue.retry(node)));
-    if (["feeding", "paused", "failed"].includes(s.phase) && s.submitted < s.total) actions.append(button(tr("停止后续提交", "Stop remaining submissions"), "cancel", () => queue.cancel(node)));
-    if (actions.childElementCount) status.append(actions);
-    if (s.message) status.append(element("small", "", s.message));
+    batchPicker.setAttribute("aria-label", tr("选择批次", "Select batch"));
+    // Keep the select mounted while progress updates arrive so its menu stays open.
+    for (const [index, batch] of batches.entries()) {
+      const time = new Date(batch.createdAt).toLocaleString(state().language === "cn" ? "zh-CN" : "en-GB");
+      const phase = batch.recovering ? tr("正在核对", "Checking jobs") : phases[batch.phase] ?? batch.phase;
+      const name = time + " · " + phase + " · " + batch.completed + "/" + batch.total;
+      const option = batchPicker.options[index];
+      if (!option) batchPicker.add(new Option(name, batch.id));
+      else {
+        if (option.value !== batch.id) option.value = batch.id;
+        if (option.text !== name) option.text = name;
+      }
+    }
+    batchPicker.options.length = batches.length;
+    batchPicker.value = activeBatchId;
+    clearHistory.textContent = tr("清理记录", "Clear history");
+    clearHistory.title = tr("清理已结束批次和去重历史", "Clear finished batches and deduplication history");
+    clearHistory.disabled = !batches.some(batch => ["done", "cancelled", "failed"].includes(batch.phase)
+      && !batch.queued && !batch.running && !batch.recovering);
+    const metrics = [
+      tr(`已提交 ${s.submitted}/${s.total}`, `Submitted ${s.submitted}/${s.total}`),
+      tr("等待 " + s.queued, "Queued " + s.queued), tr("运行 " + s.running, "Running " + s.running),
+      tr("完成 " + s.completed, "Completed " + s.completed), tr("失败 " + s.failed, "Failed " + s.failed),
+    ];
+    if (s.cancelled) metrics.push(tr("已取消 " + s.cancelled, "Cancelled " + s.cancelled));
+    if (s.skipped) metrics.push(tr("已去重 " + s.skipped, "Skipped " + s.skipped));
+    if (s.unknown) metrics.push(tr("待核对 " + s.unknown, "Untracked " + s.unknown));
+    if (s.attempts > s.submitted) metrics.push(tr(`含重试共提交 ${s.attempts} 次`, `${s.attempts} attempts including retries`));
+    batchStats.textContent = metrics.join(" · ");
+    batchActions.replaceChildren();
+    function action(role, title, method) {
+      const control = button(title, role, async () => {
+        control.disabled = true;
+        try { await queue[method](node, s.id); }
+        catch (error) { feedback(error.message); }
+        finally { renderStatus(); }
+      });
+      control.disabled = !!s.recovering;
+      batchActions.append(control);
+      return control;
+    }
+    if (s.phase === "feeding") action("pause", tr("暂停提交", "Pause"), "pause");
+    if (s.canResume) action("resume", tr("继续提交", "Resume"), "resume");
+    if (s.canRetry) action("retry", tr("重试", "Retry"), "retry");
+    if (["feeding", "paused", "failed"].includes(s.phase) && s.submitted < s.total) {
+      action("cancel", tr("停止后续提交", "Stop feeding"), "cancel");
+    }
+    if (s.canStop) {
+      const stop = action("stop-batch", tr("停止本批", "Stop batch"), "stopBatch");
+      stop.title = tr("停止提交，移除本批等待项并中断本批运行项。", "Stop feeding, remove queued jobs and interrupt the running job in this batch.");
+    }
+    batchActions.hidden = !batchActions.childElementCount;
+    batchMessage.hidden = !s.message;
+    batchMessage.textContent = s.message ?? "";
   }
 
   function renderBody() {
@@ -607,7 +698,11 @@ function buildEditor(node) {
     return removed?.apply(this, args);
   };
   editors.set(node, {
-    render, status(s) { queueState = s; renderStatus(); },
+    render,
+    status() {
+      if (state().selection.skipCompleted) refreshSelection();
+      renderStatus();
+    },
     restored() { query = ""; page = 0; staged = null; importToken++; render(); },
   });
   render();
@@ -628,7 +723,7 @@ app.registerExtension({
       getState: node => node.properties.loulanBatch,
       getSelection: selectRows,
       notify,
-      onStatus: (node, s) => editors.get(node)?.status(s),
+      onStatus: node => editors.get(node)?.status(),
     });
   },
   beforeRegisterNodeDef(type, info) {
@@ -648,6 +743,6 @@ app.registerExtension({
   },
   loadedGraphNode(node) {
     // Switching workflows can create a new canvas node for the same running batch.
-    if (isWriter(node)) editors.get(node)?.status(queue?.getStatus(node) ?? null);
+    if (isWriter(node)) editors.get(node)?.status();
   },
 });

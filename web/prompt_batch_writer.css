@@ -47,7 +47,7 @@
 .loulan-editor .ll-head > label, .loulan-editor .ll-head input, .loulan-editor input[type=search],
 .loulan-editor .ll-line > :is(input[type=text],select) { flex: 1 1 0; min-width: 0; }
 .loulan-editor .ll-options input[type=text] { width: 6em; }
-.loulan-editor .ll-summary button { width: 100%; text-align: start; font-weight: 600; }
+.loulan-editor [data-role="preview-toggle"] { flex: 1 1 180px; text-align: start; font-weight: 600; }
 .loulan-editor .ll-tabs { border-bottom: 1px solid var(--ll-line); gap: 2px; }
 .loulan-editor .ll-tabs button { background: transparent; border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 4px 12px; }
 .loulan-editor .ll-tabs button[aria-pressed=true] { border-bottom-color: #74acc8; font-weight: 600; }
@@ -70,5 +70,7 @@
 .loulan-editor .ll-import-preview { overflow-wrap: anywhere; }
 .loulan-editor .ll-errors { margin: 2px 0; padding-inline-start: 1.5em; }
 .loulan-editor .ll-note, .loulan-editor .ll-status { font-size: 12px; overflow-wrap: anywhere; }
-.loulan-editor .ll-status { padding-top: 5px; border-top: 1px solid var(--ll-line); }
+.loulan-editor .ll-status { flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 4px; padding-top: 5px; border-top: 1px solid var(--ll-line); }
+.loulan-editor .ll-batch-stats { font-variant-numeric: tabular-nums; }
+.loulan-editor [data-role="stop-batch"] { margin-inline-start: auto; border-color: #bd786c; }
 .loulan-editor .ll-note, .loulan-editor .ll-status small { max-height: 4.5em; overflow-y: auto; }

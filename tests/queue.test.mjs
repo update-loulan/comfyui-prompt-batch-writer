@@ -7,7 +7,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function makeFixture({ rows = ["A", "B"], mode = "increment", max = 100, prefix = "",
-  network, falseFromApp = false, afterCompile } = {}) {
+  network, falseFromApp = false, afterCompile, delegated = false } = {}) {
   const requests = [];
   const messages = [];
   const writer = { id: 2, type: writerType, properties: { loulanBatch: { rows: rows.map(text => ({ text })), trigger: prefix, language: "en" } } };
@@ -51,6 +51,14 @@ function makeFixture({ rows = ["A", "B"], mode = "increment", max = 100, prefix 
       return true;
     },
   };
+  if (delegated) {
+    const native = app.queuePrompt;
+    app.queueSubmission = {
+      app,
+      queuePrompt(...args) { return native.call(this.app, ...args); },
+    };
+    app.queuePrompt = function (...args) { return this.queueSubmission.queuePrompt(...args); };
+  }
   const controller = installBatchQueue(app,api,{getState:n => n.properties.loulanBatch,
     getSelection:s=>s.rows, notify:s=>messages.push(s)});
   return { requests, writer, sampler, seed, app, api, graph, unused, output, documentFor, controller, messages };
@@ -59,6 +67,71 @@ function makeFixture({ rows = ["A", "B"], mode = "increment", max = 100, prefix 
 function event(api,type,id) {
   api.dispatchEvent(new CustomEvent(type, {detail:{prompt_id:id}}));
 }
+
+test("ComfyUI's delegated QueueSubmission sees only its own native compilation", async () => {
+  const f = makeFixture({ delegated: true });
+  assert.equal(await f.app.queuePrompt(0, 1), true);
+  assert.equal(f.app.queueSubmission.app, f.app);
+  assert.deepEqual(f.requests.map(r => r.data.output[2].inputs.prompt), ["A", "B"]);
+  assert.deepEqual(f.requests.map(r => r.data.output[3].inputs.seed), [4, 5]);
+});
+
+test("a prior batch retains its own failed row and seed when a new batch starts", async () => {
+  const f = makeFixture();
+  await f.app.queuePrompt();
+  const prior = f.controller.getStatus(f.writer).id;
+  f.writer.properties.loulanBatch.rows = [{ text: "C" }];
+  await f.app.queuePrompt();
+  event(f.api, "execution_error", "job-1");
+  event(f.api, "execution_success", "job-2");
+  event(f.api, "execution_success", "job-3");
+  assert.equal(f.controller.listBatches(f.writer).length, 2);
+  assert.equal(f.controller.getStatus(f.writer).phase, "done");
+  assert.equal(f.controller.getStatus(f.writer, prior).failed, 1);
+  f.controller.retry(f.writer, prior);
+  await flush();
+  assert.deepEqual(f.requests[3].data, f.requests[0].data);
+  event(f.api, "execution_success", "job-4");
+  assert.equal(f.controller.getStatus(f.writer, prior).completed, 2);
+});
+
+test("stop targets only the chosen batch, including its running item, without counting failures", async () => {
+  const f = makeFixture();
+  const cancelled = [];
+  f.api.fetchApi = async (path, request) => {
+    if (request?.method === "POST") {
+      assert.equal(path, "/jobs/cancel");
+      cancelled.push(...JSON.parse(request.body).job_ids);
+      return { ok: true };
+    }
+    return { ok: true, json: async () => ({ status: "cancelled" }) };
+  };
+  await f.app.queuePrompt();
+  const first = f.controller.getStatus(f.writer).id;
+  event(f.api, "execution_start", "job-1");
+  await f.app.queuePrompt();
+  await f.controller.stopBatch(f.writer, first);
+  assert.deepEqual(cancelled, ["job-1", "job-2"]);
+  assert.equal(f.controller.getStatus(f.writer).queued, 2);
+  const s = f.controller.getStatus(f.writer, first);
+  assert.equal(s.cancelled, 2);
+  assert.equal(s.failed, 0);
+  assert.equal(s.phase, "cancelled");
+});
+
+test("optional dedup matches the complete prompt, preserves repetitions and ignores failed rows", async () => {
+  const f = makeFixture({ rows: ["A", "B", "A"], prefix: "style" });
+  const state = f.writer.properties.loulanBatch;
+  state.selection = { skipCompleted: true };
+  await f.app.queuePrompt(0, 2);
+  assert.deepEqual(f.requests.map(r => r.data.output[2].inputs.prompt), ["style\nA", "style\nA", "style\nB", "style\nB"]);
+  event(f.api, "execution_success", "job-1");
+  for (const id of ["job-2", "job-3", "job-4"]) event(f.api, "execution_error", id);
+  assert.deepEqual(f.controller.filterSelection(f.writer, state, state.rows), [{ text: "B" }]);
+  state.trigger = "different";
+  await f.app.queuePrompt();
+  assert.deepEqual(f.requests.slice(4).map(r => r.data.output[2].inputs.prompt), ["different\nA", "different\nB"]);
+});
 
 test("toolbar repetitions stay grouped; PNG and API contain only the selected row and actual seed", async () => {
   const f = makeFixture({prefix:"style",rows:["one\nline","two"]});

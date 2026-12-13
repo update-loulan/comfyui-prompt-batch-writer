@@ -1,4 +1,4 @@
-/** Browser-side feeder for the Loulan prompt library. No workflow or receipt is persisted here. */
+/** Browser-side feeder for the Loulan prompt library. Active batches are checkpointed in IndexedDB. */
 const WRITER = "Loulan-prompt";
 const WINDOW = 6;
 const installed = new WeakMap();
@@ -223,12 +223,129 @@ function makePayload(run, item) {
   return payload;
 }
 
+// Progress changes per item; a large workflow and its prompts are written just once.
+// Local checkpoint keys include the server's base path, Comfy user and graph node.
+function openJournal() {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("loulan-prompt-queue", 1);
+    open.onupgradeneeded = () => {
+      const db = open.result;
+      db.createObjectStore("plans");
+      db.createObjectStore("progress", { keyPath: "id" }).createIndex("owner", "key");
+      db.createObjectStore("completed", { keyPath: ["id", "row"] }).createIndex("owner", "key");
+    };
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+}
+
+function transaction(db, stores, mode, work) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(stores, mode);
+    const store = name => tx.objectStore(name);
+    tx.onabort = () => reject(tx.error || new Error("Queue checkpoint aborted"));
+    try {
+      const result = work(store);
+      tx.oncomplete = () => resolve(result);
+    } catch (error) {
+      tx.abort();
+      reject(error);
+    }
+  });
+}
+
+function serializePlan(run) {
+  return {
+    template: run.template, rows: run.rows, digests: run.digests, partner: run.partner, number: run.number,
+    beforeMode: run.beforeMode, writerId: run.writerId, repeat: run.repeat,
+    // Do not persist live API objects, browser credentials or callback arguments.
+    args: run.args[0] ? [Array.isArray(run.args[0]) ? run.args[0] : { queueNodeIds: run.args[0].queueNodeIds }] : [],
+    controls: run.controls.map(({ keys, locations, mode, choices, min, max, step }) =>
+      ({ keys, locations, mode, choices, min, max, step })),
+  };
+}
+
+function serializeProgress(run) {
+  return {
+    id: run.id, key: run.key, createdAt: run.createdAt, language: run.language, phase: run.phase,
+    total: run.total, submitted: run.submitted, completed: run.completed, attempts: run.attempts,
+    skipped: run.skipped, unknown: run.unknown, cancelledFailures: run.cancelledFailures,
+    rejected: run.rejected, blocked: run.blocked, message: run.message, priority: run.priority,
+    pending: [...run.pending], failedItems: [...run.failedItems], retryItems: [...run.retryItems],
+    reservation: run.reservation, values: run.controls.map(c => c.value),
+    options: { partialExecutionTargets: run.options?.partialExecutionTargets, previewMethod: run.options?.previewMethod },
+  };
+}
+
+function uid() {
+  if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = [...bytes].map(n => n.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+function fullText(trigger, text) {
+  return trigger ? trigger + "\n" + text : text;
+}
+
+async function fingerprint(text) {
+  if (globalThis.crypto?.subtle) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2, "0")).join("");
+  }
+  // Browsers on non-secure LAN origins may not expose WebCrypto.
+  let left = 2166136261, right = 5381;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    left = Math.imul(left ^ ch, 16777619);
+    right = Math.imul(right, 33) ^ ch;
+  }
+  return [text.length, left, right].join("-");
+}
+
+// Only a single tab may feed or reconcile a restored batch. A reload releases
+// the prior page's lock automatically, including when the renderer crashes.
+async function claimRun(run) {
+  if (!globalThis.navigator?.locks) return true;
+  return new Promise((resolve, reject) => {
+    navigator.locks.request("loulan-prompt:" + run.id, { ifAvailable: true }, lock => {
+      if (!lock) { resolve(false); return; }
+      return new Promise(release => { run.release = release; resolve(true); });
+    }).catch(reject);
+  });
+}
+
+// The frontend generates the request body inside api.queuePrompt. Supply an ID
+// on this one call only, so a reload between POST and ACK can find the job.
+function senderFor(api, reservation) {
+  return new Proxy(api, {
+    get(target, key) {
+      if (key === "fetchApi") return (route, init, ...args) => {
+        if (route === "/prompt" && init?.method === "POST" && typeof init.body === "string") {
+          const body = JSON.parse(init.body);
+          body.prompt_id = reservation.id;
+          reservation.injected = true;
+          init = { ...init, body: JSON.stringify(body) };
+        }
+        return target.fetchApi(route, init, ...args);
+      };
+      return Reflect.get(target, key, target);
+    },
+  });
+}
+
 function status(run) {
-  return { phase: run.phase, total: run.total, submitted: run.submitted,
-    queued: run.pending.size - run.running.size, running: run.running.size,
-    completed: run.completed, failed: run.failedItems.size + run.cancelledFailures + Number(run.rejected),
-    attempts: run.attempts, unknown: run.unknown,
-    canRetry: run.canRetry, message: run.message };
+  return { id: run.id, createdAt: run.createdAt, skipped: run.skipped, phase: run.phase,
+    total: run.total, submitted: run.submitted, queued: run.pending.size - run.running.size,
+    running: run.running.size, completed: run.completed,
+    failed: run.failedItems.size + Number(run.rejected), cancelled: run.cancelledFailures,
+    attempts: run.attempts, unknown: run.unknown, recovering: !!run.recovering,
+    canRetry: !!run.canRetry && !run.busy && !run.recovering,
+    canResume: run.phase === "paused" && !run.recovering,
+    canStop: !run.stopping && (run.busy || run.pending.size > 0 || ["feeding", "paused"].includes(run.phase)),
+    message: run.message };
 }
 
 function failure(message, safe = false) {
@@ -239,11 +356,13 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
   if (installed.has(app)) return installed.get(app);
   const nativeQueue = app.queuePrompt;
   const originalApp = nativeQueue.bind(app);
-  const originalApi = api.queuePrompt.bind(api);
+  const nativeApi = api.queuePrompt;
+  const originalApi = nativeApi.bind(api);
   const firstPayloads = new WeakMap();
-  const outbound = new WeakSet();
+  const outbound = new WeakMap();
   const byNode = new WeakMap();
-  const byWorkflow = new Map();
+  const groups = new Map();
+  let journal;
   const receipts = new Map();
   const earlyEvents = new Map();
   let firstCall = null;
@@ -252,24 +371,204 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
 
   const root = () => app.rootGraph ?? app.graph;
   const lang = (run, cn, en) => run.language === "en" ? en : cn;
-  function publish(run) {
-    if (byNode.get(run.node) !== run) return;
-    try { onStatus(run.node, status(run)); } catch (e) { console.error("[Loulan-prompt]", e); }
-  }
   const hasWork = run => run.retryItems.size || (!run.blocked && run.submitted < run.total);
-  function settle(run) {
+  const finished = run => !run.busy && !run.stopping && !run.reservation && !run.pending.size
+    && (["done", "cancelled"].includes(run.phase) || (run.phase === "failed" && !run.canRetry));
+
+  function publish(run) {
+    const node = run.group.nodeRef.deref();
+    if (!node) return;
+    try { onStatus(node, status(run)); } catch (e) { console.error("[Loulan-prompt]", e); }
+  }
+
+  function storageFailure(group, error) {
+    if (group.storageError) return;
+    group.storageError = true;
+    console.warn("[Loulan-prompt] Local checkpoint unavailable", error?.name);
+    notify("Loulan-prompt · 浏览器存储不可用，刷新后可能无法恢复进度。 / Local checkpoints unavailable.");
+  }
+
+  function checkpoint(run, { plan = false, success } = {}) {
+    const group = run.group;
+    if (!group.db || group.storageError) return Promise.resolve();
+    const removePlan = finished(run);
+    const state = serializeProgress(run);
+    state.compact = removePlan;
+    return transaction(group.db, ["progress", "plans", "completed"], "readwrite", store => {
+      store("progress").put(state);
+      if (removePlan) store("plans").delete(run.id);
+      else if (plan) store("plans").put(serializePlan(run), run.id);
+      if (success) store("completed").put({ key: group.key, id: run.id, ...success });
+    }).then(() => { run.checkpointed = true; }).catch(error => storageFailure(group, error));
+  }
+
+  function settle(run, success) {
     if (["feeding", "paused"].includes(run.phase) && !hasWork(run)) run.phase = run.blocked ? "failed" : "submitted";
     if (run.phase === "submitted" && run.pending.size === 0) run.phase = "done";
-    if (run.phase === "failed") run.canRetry = (!run.blocked && run.submitted < run.total) || run.failedItems.size > 0;
-    const finished = ["done", "cancelled"].includes(run.phase) && !run.busy;
-    if (finished || (run.phase === "failed" && !run.canRetry && !run.pending.size)) {
+    run.canRetry = run.phase === "failed" && ((!run.blocked && run.submitted < run.total) || run.failedItems.size > 0);
+    const saved = checkpoint(run, { success });
+    if (finished(run)) {
       run.template = null;
       run.rows = [];
+      run.digests = [];
       run.controls = [];
-      if (byWorkflow.get(run.key) === run) byWorkflow.delete(run.key);
+      run.node = null;
+      run.seen.clear();
+      saved.then(() => run.release?.());
     }
     publish(run);
   }
+
+  function groupFor(node) {
+    const graph = root();
+    const known = byNode.get(node);
+    if (known && known.graph === graph && graph.id === known.graphId) return known.group;
+    const writerId = [...liveNodes(graph)].find(([, n]) => n === node)?.[0];
+    if (!writerId) return known?.group;
+    const stable = graph.id && graph.id !== "00000000-0000-0000-0000-000000000000";
+    const key = JSON.stringify([api.api_base, api.user, stable ? graph.id : uid(), writerId]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, runs: [], completed: new Map(), fingerprints: new WeakMap() };
+      groups.set(key, group);
+      if (stable && globalThis.indexedDB) {
+        group.ready = restoreGroup(group).catch(error => storageFailure(group, error));
+      }
+    }
+    group.nodeRef = new WeakRef(node);
+    byNode.set(node, { graph, graphId: graph.id, group });
+    return group;
+  }
+
+  function recordSuccess(group, id, digest) {
+    if (!group.completed.has(digest)) group.completed.set(digest, new Set());
+    group.completed.get(digest).add(id);
+  }
+
+  // The UI needs a synchronous count. Compute only missing digests off the
+  // render path, then refresh once. Submission waits for the exact result.
+  function prepareSelection(group, state, rows) {
+    const pending = [];
+    for (const row of rows) {
+      let entry = group.fingerprints.get(row);
+      if (!entry || entry.text !== row.text || entry.trigger !== state.trigger) {
+        entry = { text: row.text, trigger: state.trigger };
+        group.fingerprints.set(row, entry);
+        entry.ready = fingerprint(fullText(state.trigger, row.text)).then(digest => { entry.digest = digest; });
+      }
+      if (!entry.digest) pending.push(entry.ready);
+    }
+    if (pending.length) return Promise.all(pending);
+  }
+
+  function filterSelection(node, state, rows) {
+    if (!state.selection?.skipCompleted) return rows;
+    const group = groupFor(node);
+    if (group?.completed.size && !group.previewPending) {
+      group.previewPending = prepareSelection(group, state, rows);
+      group.previewPending?.then(() => {
+        group.previewPending = null;
+        const current = group.nodeRef.deref();
+        if (current) onStatus(current, group.runs[0] ? status(group.runs[0]) : null);
+      });
+    }
+    const seen = new Set();
+    return rows.filter(row => {
+      const text = fullText(state.trigger, row.text);
+      const entry = group?.fingerprints.get(row);
+      if (seen.has(text) || (entry && entry.text === row.text && entry.trigger === state.trigger
+        && group.completed.has(entry.digest))) return false;
+      seen.add(text);
+      return true;
+    });
+  }
+
+  async function restoreGroup(group) {
+    journal ??= openJournal();
+    const db = group.db = await journal;
+    const [states, completed] = await transaction(db, ["progress", "completed"], "readonly",
+      store => ["progress", "completed"].map(name => store(name).index("owner").getAll(group.key)));
+    for (const row of completed.result) recordSuccess(group, row.id, row.digest);
+    for (const state of states.result.sort((a, b) => b.createdAt - a.createdAt)) {
+      const run = { ...state, group, checkpointed: true, pending: new Map(state.pending),
+        retryItems: new Map(state.retryItems), failedItems: new Map(state.failedItems),
+        running: new Set(), seen: new Set(), controls: [], rows: [] };
+      if (state.compact) {
+        group.runs.push(run);
+        continue;
+      }
+      const owner = await claimRun(run);
+      if (!owner) {
+        notify(lang(run, "其他页面正在处理此批次，请在原页面操作，或关闭原页面后刷新。",
+          "This batch is open in another tab. Use that tab, or close it and refresh."));
+        continue;
+      }
+      const plan = await transaction(db, ["plans"], "readonly", store => store("plans").get(run.id));
+      if (plan.result) {
+        Object.assign(run, plan.result);
+        run.node = group.nodeRef.deref();
+        if (!globalThis.navigator?.locks) {
+          notify(lang(run, "浏览器未提供跨页锁。请只在一个页面继续该批次。",
+            "Cross-tab locking is unavailable. Resume this batch in a single tab."));
+        }
+        run.controls.forEach((control, i) => { control.value = state.values[i]; });
+        if (run.phase === "feeding") run.phase = "paused";
+        if (run.reservation) {
+          // Never re-submit an in-flight item automatically. Reconcile its
+          // preassigned prompt ID just like an acknowledged queue receipt.
+          const { id, item, retry } = run.reservation;
+          run.reservation = null;
+          run.pending.set(id, item);
+          run.attempts++;
+          if (retry) {
+            run.failedItems.delete(item.index);
+            run.retryItems.delete(item.index);
+          } else {
+            run.submitted++;
+            for (const control of run.controls) control.value = nextValue(control);
+          }
+        }
+        for (const id of run.pending.keys()) {
+          run.seen.add(id);
+          receipts.set(id, run);
+        }
+        run.recovering = run.pending.size > 0;
+      } else {
+        run.release?.();
+      }
+      group.runs.push(run);
+      if (plan.result) {
+        settle(run);
+        if (run.recovering) void reconcile(run);
+      } else publish(run);
+    }
+    if (group.runs.length) publish(group.runs[0]);
+  }
+
+  async function clearHistory(node) {
+    const group = groupFor(node);
+    if (!group) return;
+    const ids = new Set(group.runs.filter(run => !run.busy && !run.pending.size && !run.stopping &&
+      ["done", "cancelled", "failed"].includes(run.phase)).map(run => run.id));
+    if (!ids.size) return;
+    for (const run of group.runs) if (ids.has(run.id)) run.release?.();
+    group.runs = group.runs.filter(run => !ids.has(run.id));
+    for (const [digest, owners] of group.completed) {
+      for (const id of owners) if (ids.has(id)) owners.delete(id);
+      if (!owners.size) group.completed.delete(digest);
+    }
+    if (group.db) {
+      await transaction(group.db, ["progress", "plans", "completed"], "readwrite", store => {
+        for (const id of ids) {
+          store("plans").delete(id);
+          store("progress").delete(id);
+          store("completed").delete(IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER]));
+        }
+      }).catch(error => storageFailure(group, error));
+    }
+    onStatus(node, group.runs.length ? status(group.runs[0]) : null);
+  }
+
   function stop(run, error, retryable) {
     if (run.phase === "cancelled") return;
     run.phase = "failed";
@@ -291,14 +590,24 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
       }
       return;
     }
-    if (kind === "running") run.running.add(id);
+    let success;
+    if (kind === "running") {
+      if (run.running.has(id)) return;
+      run.running.add(id);
+    }
     else {
       receipts.delete(id);
       const item = run.pending.get(id);
       run.pending.delete(id);
       run.running.delete(id);
-      if (kind === "completed") run.completed++;
-      else if (kind === "missing") {
+      if (kind === "completed") {
+        run.completed++;
+        const row = Math.floor(item.index / run.repeat);
+        success = { row, digest: item.digest };
+        recordSuccess(run.group, run.id, item.digest);
+      } else if (kind === "missing" && run.phase === "cancelled") {
+        run.cancelledFailures++;
+      } else if (kind === "missing") {
         run.unknown++;
         run.message = lang(run, "任务已从队列和历史记录中移除，请核对结果。", "Job removed from queue and history. Check its result.") + " " + id;
         if (run.phase === "feeding") run.phase = "paused";
@@ -309,7 +618,8 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
         run.message = lang(run, "执行失败或中断。重试将使用该任务原来的提示词和种子。", "Execution failed or was interrupted. Retry uses the original prompt and seed.") + " " + id;
       } else run.cancelledFailures++;
     }
-    settle(run);
+    if (!run.pending.size) run.recovering = false;
+    settle(run, success);
     schedule(run);
   }
   for (const [type, kind] of [["execution_start", "running"], ["execution_success", "completed"],
@@ -317,42 +627,97 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
     api.addEventListener?.(type, e => eventFor(e.detail?.prompt_id, kind));
   }
 
+  async function jobState(id) {
+    if (!api.fetchApi) return (await api.getJobDetail(id))?.status;
+    const response = await api.fetchApi("/jobs/" + encodeURIComponent(id));
+    if (response.ok) return (await response.json()).status;
+    if (response.status !== 404) return;
+    // Older backends do not expose /jobs. Check the live queue before
+    // history, so a normal transition from running to complete is safe.
+    const queue = await api.getQueue({ throwOnError: true });
+    const matches = item => (item.prompt?.[1] ?? item.id ?? item[1]) === id;
+    if (queue.Running.some(matches)) return "running";
+    if (queue.Pending.some(matches)) return "pending";
+    const history = await api.fetchApi("/history/" + encodeURIComponent(id));
+    if (history.ok) return (await history.json())[id]?.status?.status_str || "missing";
+    if (history.status === 404) return "missing";
+  }
+
   async function reconcile(run) {
-    // The jobs endpoint recovers missed websocket events after reconnect.
+    if (run.reconciling) return;
+    run.reconciling = true;
+    clearTimeout(run.poll);
+    run.poll = null;
+    let checked = true;
     try {
       for (const id of [...run.pending.keys()]) {
         if (!run.pending.has(id)) continue;
-        let detail;
-        if (api.fetchApi) {
-          const response = await api.fetchApi("/jobs/" + encodeURIComponent(id));
-          if (response.status === 404 && run.pending.has(id)) {
-            // The new jobs API is present on 1.59.6. A missing job is
-            // authoritative only after confirming neither queue contains it.
-            const queue = await api.getQueue({ throwOnError: true });
-            const present = [...queue.Pending, ...queue.Running].some(x => (x.prompt?.[1] ?? x.id ?? x[1]) === id);
-            if (!present && run.pending.has(id)) eventFor(id, "missing");
-            continue;
-          }
-          if (!response.ok) continue;
-          detail = await response.json();
-        } else detail = await api.getJobDetail(id);
+        const phase = await jobState(id);
         if (!run.pending.has(id)) continue;
-        const phase = detail?.status;
         if (["completed", "success"].includes(phase)) eventFor(id, "completed");
         else if (["cancelled", "canceled", "failed", "error"].includes(phase)) eventFor(id, "failed");
-        else if (phase === "running" || phase === "in_progress") eventFor(id, "running");
+        else if (["running", "in_progress"].includes(phase)) eventFor(id, "running");
+        else if (phase === "missing") eventFor(id, "missing");
+        else if (!["pending", "queued", "held"].includes(phase)) checked = false;
       }
-    } catch { /* the next poll or websocket event will reconcile */ }
-    run.poll = null;
+    } catch { checked = false; }
+    run.reconciling = false;
+    if (run.recovering && (checked || !run.pending.size)) {
+      run.recovering = false;
+      settle(run);
+    }
     schedule(run);
   }
+
   function schedule(run) {
-    if (run.pending.size && !run.poll && api.getJobDetail) {
-      run.poll = setTimeout(() => void reconcile(run), 20000);
+    if (run.pending.size && !run.poll && !run.reconciling && (api.getJobDetail || api.fetchApi)) {
+      run.poll = setTimeout(() => void reconcile(run), run.recovering || run.phase === "cancelled" ? 2500 : 20000);
       run.poll?.unref?.();
     }
-    if (run.phase === "feeding" && !run.busy && hasWork(run) && run.pending.size < WINDOW) {
+    if (run.phase === "feeding" && !run.recovering && !run.busy && hasWork(run) && run.pending.size < WINDOW) {
       void pump(run);
+    }
+  }
+
+  async function cancelPending(run) {
+    if (!run.pending.size) return;
+    const ids = [...run.pending.keys()];
+    const response = await api.fetchApi("/jobs/cancel", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_ids: ids }),
+    });
+    if (!response.ok) {
+      // Only use ID-scoped operations. Older backends may ignore a body
+      // passed to /interrupt and stop an unrelated user's running job.
+      if (![404, 405].includes(response.status)) throw new Error("Cancel returned HTTP " + response.status);
+      const removed = await api.fetchApi("/queue", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ delete: ids }),
+      });
+      if (!removed.ok) throw new Error("Delete returned HTTP " + removed.status);
+      run.message = lang(run, "后端仅支持移除本批排队项，当前运行项会继续。", "Queued items removed. This backend cannot safely interrupt a running job.");
+    }
+    await reconcile(run);
+  }
+
+  async function stopBatch(node, id) {
+    const run = runFor(node, id);
+    if (!run || run.stopping || run.recovering) return;
+    run.stopping = true;
+    run.phase = "cancelled";
+    run.message = "";
+    settle(run);
+    try {
+      await cancelPending(run);
+      // A POST already in progress may obtain its receipt during cancellation.
+      if (run.sending) await run.sending;
+      if (run.pending.size) await cancelPending(run);
+    } catch (error) {
+      run.message = lang(run, "已停止提交，部分任务取消状态待核对。", "Submission stopped. Check pending cancellations.") + " " + error.message;
+      notify(run.message);
+    } finally {
+      run.stopping = false;
+      settle(run);
+      schedule(run);
     }
   }
 
@@ -399,17 +764,34 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
     const retry = !!run.retryItems.size;
     const item = retry ? run.retryItems.values().next().value :
       { index: run.submitted, values: run.controls.map(control => control.value) };
+    item.digest ??= run.digests[Math.floor(item.index / run.repeat)];
     const payload = makePayload(run, item);
     const number = numberFor(run);
     if (nativeData) Object.assign(nativeData, payload);
-    outbound.add(payload);
+    const id = uid();
+    const reservation = run.reservation = { id, item, retry };
+    await checkpoint(run);
+    if (run.checkpointed && run.group.storageError) {
+      run.reservation = null;
+      throw failure(lang(run, "无法更新本地批次记录，请检查浏览器空间后刷新并核对进度。",
+        "Could not update the checkpoint. Check browser storage and reload before continuing."));
+    }
+    if (run.phase !== "feeding") {
+      run.reservation = null;
+      throw failure("Submission paused.", true);
+    }
+    outbound.set(payload, reservation);
+    let releaseRequest;
+    run.sending = new Promise(resolve => { releaseRequest = resolve; });
     inFlight++;
     try {
-      const response = nativeData ? await originalApi(number, payload, options) : await api.queuePrompt(number, payload, options);
+      const response = nativeData ? await nativeApi.call(senderFor(api, reservation), number, payload, options)
+        : await api.queuePrompt(number, payload, options);
+      run.reservation = null;
       accepted(run, response, item, retry);
       if (!retry) {
         const live = liveNodes(root());
-        const origin = byNode.get(run.node) === run && live.get(run.writerId) === run.node;
+        const origin = run.group.runs[0] === run && live.get(run.writerId) === run.node;
         for (const [i, control] of run.controls.entries()) {
           control.value = nextValue(control);
           if (!nativeData && origin && control.sync && live.get(control.source.id) === control.source.node &&
@@ -426,6 +808,7 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
           } else if (!nativeData) control.sync = false;
         }
       }
+      await checkpoint(run);
       if (Object.keys(response.node_errors ?? {}).length || response.error) {
         const error = failure(lang(run, "服务器接受了部分输出，但报告了节点错误。", "Server accepted the job with node errors."), true);
         error.accepted = true;
@@ -436,21 +819,34 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
       // If the response to a retry was lost, its former execution failure is
       // no longer proof that it is safe to submit that logical item again.
       if (!safeToRetry(error) && !error.accepted) {
-        if (retry) {
-          run.failedItems.delete(item.index);
-          run.retryItems.delete(item.index);
+        // A lost response can still represent a successful POST. Reconcile
+        // the preassigned id, without submitting that logical item a second time.
+        if (!reservation.injected) {
+          if (retry) {
+            run.failedItems.delete(item.index);
+            run.retryItems.delete(item.index);
+          }
+          run.unknown++;
+        } else if (!run.pending.has(id) && !run.seen.has(id)) {
+          accepted(run, { prompt_id: id }, item, retry);
+          if (!retry) for (const control of run.controls) control.value = nextValue(control);
+          run.recovering = run.pending.has(id);
+          if (run.recovering) void reconcile(run);
+          error.uncertain = true;
         }
-        run.unknown++;
       }
       throw error;
     } finally {
+      run.reservation = null;
+      releaseRequest();
+      run.sending = null;
       inFlight--;
       if (!inFlight) earlyEvents.clear();
     }
   }
 
   api.queuePrompt = async function (number, data, options, ...args) {
-    if (outbound.has(data)) return originalApi(number, data, options, ...args);
+    if (outbound.has(data)) return nativeApi.call(senderFor(api, outbound.get(data)), number, data, options, ...args);
     const ctx = firstPayloads.get(data);
     if (ctx && ctx === firstCall && !ctx.called) {
       ctx.called = true;
@@ -484,7 +880,7 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
   };
 
   async function nativeItem(run) {
-    if (firstCall || app.processingQueue) throw failure(lang(run, "ComfyUI 正在提交另一个任务。", "ComfyUI is submitting another job."), true);
+    if (firstCall || app.processingQueue || app.queueSubmission?.processingQueue) throw failure(lang(run, "ComfyUI 正在提交另一个任务。", "ComfyUI is submitting another job."), true);
     const verifyOrigin = () => {
       const graph = root();
       if (liveNodes(graph).get(run.writerId) !== run.node) {
@@ -501,6 +897,13 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
     const receiver = new Proxy(app, {
       get(target, name) {
         if (name === "rootGraph") return verifyOrigin();
+        // Newer frontends delegate queuing to a QueueSubmission instance
+        // which captures the original app. Only this call sees our receiver.
+        if (name === "queueSubmission" && target.queueSubmission?.app === target) {
+          return new Proxy(target.queueSubmission, {
+            get(queue, key) { return key === "app" ? receiver : Reflect.get(queue, key, queue); },
+          });
+        }
         if (name === "graphToPrompt") return async (...args) => {
           const data = await target.graphToPrompt(...args);
           firstPayloads.set(data, ctx);
@@ -521,6 +924,7 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
       }
       if (initial) {
         for (const control of run.controls) {
+          if (!control.liveWidget) continue;
           control.lastLive = control.liveWidget.value;
           control.sync = true;
           if (!run.beforeMode) control.value = control.lastLive;
@@ -540,7 +944,10 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
         // Finish each complete request before reserving the next cursor.
       }
     } catch (error) {
-      if (run.phase !== "paused") stop(run, error, safeToRetry(error));
+      if (error.uncertain && run.phase === "feeding") {
+        run.phase = "paused";
+        run.message = lang(run, "提交响应丢失，已按任务 ID 核对，请检查批次后继续。", "Lost receipt. Check the batch before continuing.");
+      } else if (run.phase !== "paused") stop(run, error, safeToRetry(error));
     } finally {
       run.busy = false;
       settle(run);
@@ -548,47 +955,43 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
     }
   }
 
-  function keyFor(node) {
-    const graph = root();
-    if (!graph?.id) return null;
-    const entry = [...liveNodes(graph)].find(([, n]) => n === node);
-    return entry ? graph.id + "/" + entry[0] : null;
+  function runFor(node, id) {
+    const runs = groupFor(node)?.runs ?? [];
+    const run = id ? runs.find(batch => batch.id === id) : runs[0];
+    if (run && run.template) run.node = node;
+    return run;
   }
-  function runFor(node) {
-    const existing = byNode.get(node);
-    if (existing) return existing;
-    const restored = byWorkflow.get(keyFor(node));
-    if (restored) {
-      byNode.set(node, restored);
-      restored.node = node;
-    }
-    return restored;
-  }
+
   const controller = {
-    getStatus(node) { const run = runFor(node); return run ? status(run) : null; },
-    pause(node) {
-      const run = runFor(node);
-      if (run?.phase === "feeding") { run.phase = "paused"; publish(run); }
+    listBatches(node) { return groupFor(node)?.runs.map(status) ?? []; },
+    getStatus(node, id) { const run = runFor(node, id); return run ? status(run) : null; },
+    filterSelection,
+    clearHistory,
+    stopBatch,
+    pause(node, id) {
+      const run = runFor(node, id);
+      if (run?.phase === "feeding") { run.phase = "paused"; settle(run); }
     },
-    resume(node) {
-      const run = runFor(node);
-      if (run?.phase === "paused") { run.phase = "feeding"; settle(run); schedule(run); }
+    resume(node, id) {
+      const run = runFor(node, id);
+      if (run?.phase === "paused" && !run.recovering) { run.phase = "feeding"; settle(run); schedule(run); }
     },
-    retry(node) {
-      const run = runFor(node);
-      if (run?.phase === "failed" && run.canRetry) {
+    retry(node, id) {
+      const run = runFor(node, id);
+      if (run?.phase === "failed" && run.canRetry && !run.busy && !run.recovering) {
         run.retryItems = new Map(run.failedItems);
         run.phase = "feeding"; run.rejected = false; run.canRetry = false; run.message = "";
         settle(run); schedule(run);
       }
     },
-    cancel(node) {
-      const run = runFor(node);
+    cancel(node, id) {
+      const run = runFor(node, id);
       if (run && ["feeding", "paused", "failed"].includes(run.phase)) {
         run.phase = "cancelled"; run.canRetry = false; settle(run);
       }
     },
   };
+
   app.queuePrompt = async function (number = 0, batchCount = 1, ...args) {
     if (preparing || firstCall) { notify("Loulan-prompt · 正在提交 / Submission in progress"); return false; }
     const graph = root();
@@ -613,12 +1016,26 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
         notify(lang(run, "有多个提示词节点参与本次执行，请每次选择一个。", "Multiple prompt writers feed these outputs. Select one per run."));
         return false;
       }
-      const previous = runFor(node);
-      if (previous && (["feeding", "paused"].includes(previous.phase) || previous.busy)) {
+      const group = groupFor(node);
+      if (!group) throw failure("Cannot identify the active workflow.");
+      await group.ready;
+      if (liveNodes(root()).get(writerId) !== node) throw failure("Workflow changed before submission.");
+      if (group.runs.some(previous => previous.phase === "feeding" || previous.busy)) {
         notify(lang(run, "此批次仍在提交。", "This batch is already being submitted."));
         return false;
       }
-      const rows = getSelection(state).map(row => state.trigger ? state.trigger + "\n" + row.text : row.text);
+      const selectedRows = getSelection(state);
+      const prepared = prepareSelection(group, state, selectedRows);
+      const entries = selectedRows.map(row => group.fingerprints.get(row));
+      const dedup = state.selection?.skipCompleted;
+      await prepared;
+      const rows = [], digests = [], seen = new Set();
+      for (const entry of entries) {
+        if (dedup && (group.completed.has(entry.digest) || seen.has(entry.digest))) continue;
+        if (dedup) seen.add(entry.digest);
+        rows.push(fullText(entry.trigger, entry.text));
+        digests.push(entry.digest);
+      }
       if (!rows.length) { notify(lang(run, "没有选中有效提示词。", "No eligible prompts selected.")); return false; }
       const repeat = Math.max(1, Math.trunc(Number(batchCount) || 1));
       if (!Number.isSafeInteger(rows.length * repeat)) { notify(lang(run, "批次数无效。", "Invalid batch count.")); return false; }
@@ -626,17 +1043,17 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
       stripLibraries(template);
       stripPromptFallbacks(template.workflow, live, data.output, writerId);
       if (!serializedNodes(template.workflow).has(writerId)) throw failure("Cannot locate Loulan-prompt in workflow metadata.");
-      Object.assign(run, { template, controls: collectControls(live, data.output), rows, repeat, total: rows.length * repeat,
+      Object.assign(run, { id: uid(), group, key: group.key, createdAt: Date.now(), skipped: selectedRows.length - rows.length,
+        template, controls: collectControls(live, data.output), rows, digests, repeat, total: rows.length * repeat,
         args, number, partner: [...active].some(id => live.get(id)?.constructor?.nodeData?.api_node),
         beforeMode: app.ui?.settings?.getSettingValue?.("Comfy.WidgetControlMode") === "before",
         submitted: 0, completed: 0, attempts: 0, unknown: 0, cancelledFailures: 0,
         pending: new Map(), running: new Set(), seen: new Set(),
         failedItems: new Map(), retryItems: new Map(), phase: "feeding",
         rejected: false, canRetry: false, message: "" });
-      byNode.set(node, run);
-      const key = keyFor(node);
-      run.key = key;
-      if (key) byWorkflow.set(key, run);
+      if (!await claimRun(run)) throw failure("Could not reserve this batch.");
+      group.runs.unshift(run);
+      await checkpoint(run, { plan: true });
       publish(run);
       preparing = null;
       await pump(run);

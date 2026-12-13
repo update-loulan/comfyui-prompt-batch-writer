@@ -12,8 +12,8 @@
         70
       ],
       "size": [
-        495,
-        555
+        530,
+        614
       ],
       "flags": {},
       "order": 0,
@@ -59,7 +59,8 @@
             "randomCount": 1,
             "sampleSeed": "0",
             "shuffle": false,
-            "shuffleSeed": "0"
+            "shuffleSeed": "0",
+            "skipCompleted": false
           }
         },
         "Node name for S&R": "Loulan-prompt"
@@ -126,8 +127,7 @@
         40,
         65
       ]
-    },
-    "frontendVersion": "1.59.6"
+    }
   },
   "version": 0.4
 }

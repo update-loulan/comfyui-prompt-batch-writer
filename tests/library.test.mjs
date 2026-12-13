@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   createState, fromPreset, makeRow, migrateLegacy, normalizeState,
-  parseText, readFiles, selectRows, toPreset,
+  exportJsonLines, parseText, readFiles, selectRows, toPreset,
 } from "../web/library.js";
 
 test("CSV reads a named column, quotes and original physical row numbers", () => {
@@ -14,6 +14,57 @@ test("CSV reads a named column, quotes and original physical row numbers", () =>
   assert.equal(result.skipped, 1);
   assert.deepEqual(parseText("a,10\nb,11", "A.CSV").rows.map(row => row.text), ["a", "b"]);
   assert.throws(() => parseText('prompt\none\n"unfinished', "broken.csv"), /line 3/);
+  const padded = parseText('id,prompt\r\n1, \t"first\r\nsecond" \r\n2, "third"', "padded.csv");
+  assert.deepEqual(padded.rows.map(r => [r.text, r.sourceRow]), [["first\r\nsecond", 2], ["third", 4]]);
+});
+
+test("JSON and JSONL import the same structured prompts with the complete composition", async () => {
+  const prompts = Array.from({ length: 100 }, (_, i) => ({
+    high_level_description: "A blue teapot " + i,
+    style_description: { lighting: "window light" },
+    compositional_deconstruction: { background: "wall", elements: [{ type: "obj", bbox: [20, 40, 900, 950] }] },
+  }));
+  const data = JSON.stringify(prompts, null, 2);
+  const lines = prompts.map(item => JSON.stringify(item)).join("\r\n");
+  const array = await readFiles([new File([data], "captions.json")]);
+  const stream = await readFiles([new File([lines], "captions.jsonl")]);
+  for (const result of [array, stream]) {
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.skipped, 0);
+    assert.deepEqual(result.rows.map(row => JSON.parse(row.text)), prompts);
+  }
+  assert.equal(parseText(JSON.stringify(prompts[0]), "single.json").rows[0].text, array.rows[0].text);
+  assert.deepEqual(exportJsonLines(stream.rows).trimEnd().split("\n").map(line => JSON.parse(line)), prompts);
+  assert.throws(() => parseText('"ok"\n\n{malformed}', "errors.jsonl"), /line 3/);
+});
+
+test("JSONL export preserves selected order, trigger, multiline prompts and literal braces", () => {
+  const state = normalizeState({
+    rows: ["A\nB", { text: "disabled", enabled: false }, '{"prompt":"literal"}', "{plain}", "中文"],
+    selection: { shuffle: true, shuffleSeed: "roundtrip", skipCompleted: true },
+  });
+  assert.equal(state.selection.skipCompleted, true);
+  assert.equal(createState().selection.skipCompleted, false);
+  const selected = selectRows(state);
+  for (const trigger of ["", "trigger"]) {
+    const file = exportJsonLines(selected, trigger);
+    const imported = parseText(file, "selected.jsonl");
+    assert.deepEqual(imported.rows.map(row => row.text), selected.map(row => trigger ? trigger + "\n" + row.text : row.text));
+  }
+});
+
+test("file import handles UTF-8, GBK and UTF-16 BOM and reports undecodable input", async () => {
+  const files = [
+    new File([new Uint8Array([0xd6, 0xd0, 0xce, 0xc4])], "gbk.txt"),
+    new File(["中文"], "utf8.txt"),
+    new File(["\ufeff中文"], "bom.txt"),
+    new File([new Uint8Array([0xff, 0xfe, 0x2d, 0x4e, 0x87, 0x65])], "le.txt"),
+    new File([new Uint8Array([0xfe, 0xff, 0x4e, 0x2d, 0x65, 0x87])], "be.txt"),
+    new File([new Uint8Array([0xff])], "broken.txt"),
+  ];
+  const result = await readFiles(files);
+  assert.deepEqual(result.rows.map(row => row.text), Array(5).fill("中文"));
+  assert.deepEqual(result.errors.map(error => error.source), ["broken.txt"]);
 });
 
 test("TXT preserves the whole file, JSON accepts lists, named objects and scalar text", () => {
