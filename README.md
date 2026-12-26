@@ -4,7 +4,13 @@ ComfyUI 的批量提示词节点。把 `Loulan-prompt` 的字符串输出接到�
 
 A paginated prompt library for ComfyUI. Connect the node’s STRING output to a prompt input in your workflow and use the standard Run button.
 
-## 0.3.0 更新说明 · Release notes
+## 0.3.1 更新说明 · Release notes
+
+修复部分新版前端点击运行后首条提示词无法提交的问题。提示词所在的输出分支校验失败时，该条会保留在下次可选列表里。暂停期间丢失提交回执时，无法核实的任务不会被重复提交。首条被拒后重试仍沿用原种子。导入带有 `prompts` 或 `rows` 字段的结构化提示词时会保留完整内容。[完整更新说明与示例下载](https://github.com/update-loulan/comfyui-prompt-batch-writer/releases/tag/v0.3.1)
+
+Version 0.3.1 restores batch submission on newer frontends, keeps rejected prompts eligible, guards against duplicate submissions after a lost receipt and preserves the original seed on retry. Structured captions retain nested prompt and row data. [Release notes and examples](https://github.com/update-loulan/comfyui-prompt-batch-writer/releases/tag/v0.3.1)
+
+### 0.3.0
 
 修复部分 ComfyUI 前端点运行后一直显示 0 条已提交的问题。新版本支持按批次查进度、刷新后恢复、单独停止本批、跳过成功记录和导出所选提示词。新增结构化 JSON、JSONL 和 GBK 文件支持。[完整更新说明](https://github.com/update-loulan/comfyui-prompt-batch-writer/releases/tag/v0.3.0)
 

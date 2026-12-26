@@ -7,7 +7,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function makeFixture({ rows = ["A", "B"], mode = "increment", max = 100, prefix = "",
-  network, falseFromApp = false, afterCompile, delegated = false } = {}) {
+  network, falseFromApp = false, afterCompile, delegated = false, rewrap = false } = {}) {
   const requests = [];
   const messages = [];
   const writer = { id: 2, type: writerType, properties: { loulanBatch: { rows: rows.map(text => ({ text })), trigger: prefix, language: "en" } } };
@@ -43,7 +43,8 @@ function makeFixture({ rows = ["A", "B"], mode = "increment", max = 100, prefix 
       for(let i=0;i<batch;i++) {
         const data = await this.graphToPrompt(this.graph);
         if (afterCompile) await afterCompile(this,data);
-        const result = await api.queuePrompt(number,data,{partialExecutionTargets:args?.queueNodeIds ?? args});
+        const compiled = rewrap ? { ...data, output: { ...data.output } } : data;
+        const result = await api.queuePrompt(number,compiled,{partialExecutionTargets:args?.queueNodeIds ?? args});
         if (falseFromApp || !result) return false;
         if (mode === "increment") seed.value = Math.min(seed.value + 1,max);
         else if (mode === "randomize") seed.value = 77;
@@ -68,12 +69,177 @@ function event(api,type,id) {
   api.dispatchEvent(new CustomEvent(type, {detail:{prompt_id:id}}));
 }
 
+// Two fresh controllers see the same structured-cloned checkpoint, as on
+// reload. Only the stores and operations used by checkpoint/restore are needed.
+function memoryJournal(t) {
+  const tables = { plans: new Map(), progress: new Map(), completed: new Map() };
+  const db = {
+    transaction() {
+      const tx = {
+        objectStore(name) {
+          const rows = tables[name];
+          return {
+            put(value, key = name === "completed" ? [value.id, value.row] : value.id) {
+              rows.set(key, structuredClone(value));
+            },
+            get(key) { return { result: structuredClone(rows.get(key)) }; },
+            delete(key) { rows.delete(key); },
+            index() {
+              return { getAll: key => ({ result: structuredClone([...rows.values()].filter(row => row.key === key)) }) };
+            },
+          };
+        },
+      };
+      queueMicrotask(() => tx.oncomplete());
+      return tx;
+    },
+  };
+  const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  const open = () => {
+    const request = { result: db };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  };
+  Object.defineProperty(globalThis, "indexedDB", { configurable: true, value: { open } });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "indexedDB", original);
+    else delete globalThis.indexedDB;
+  });
+  if (globalThis.navigator?.locks) {
+    // The earlier tab would release its web lock when closing.
+    const locks = Object.getOwnPropertyDescriptor(navigator, "locks");
+    Object.defineProperty(navigator, "locks", { configurable: true, value: undefined });
+    t.after(() => {
+      if (locks) Object.defineProperty(navigator, "locks", locks);
+      else delete navigator.locks;
+    });
+  }
+}
+
+function partialReceipt(output = "4") {
+  return { prompt_id: "partial", number: 1, node_errors: {
+    "3": { errors: [{ message: "Invalid sampler" }], dependent_outputs: [output] },
+  } };
+}
+
+test("partial output success never completes a rejected writer, even before the receipt", async () => {
+  for (const early of [false, true]) {
+    const f = makeFixture({ rows: ["A"], network(i, api) {
+      if (i !== 1) return { prompt_id: "second", number: 2 };
+      if (early) event(api, "execution_success", "partial");
+      return partialReceipt();
+    } });
+    const state = f.writer.properties.loulanBatch;
+    state.selection = { skipCompleted: true };
+    assert.equal(await f.app.queuePrompt(), false);
+    if (!early) event(f.api, "execution_success", "partial");
+    const status = f.controller.getStatus(f.writer);
+    assert.equal(status.completed, 0);
+    assert.equal(status.failed, 1);
+    assert.equal(status.canRetry, false);
+    assert.equal(await f.app.queuePrompt(), true);
+    assert.equal(f.requests.length, 2);
+    event(f.api, "execution_success", "second");
+    assert.deepEqual(f.controller.filterSelection(f.writer, state, state.rows), []);
+  }
+});
+
+test("errors on an unrelated output preserve deduplication for a successful writer", async () => {
+  const f = makeFixture({ rows: ["A"], network: () => partialReceipt("5") });
+  const state = f.writer.properties.loulanBatch;
+  state.selection = { skipCompleted: true };
+  await f.app.queuePrompt();
+  event(f.api, "execution_success", "partial");
+  assert.equal(f.controller.getStatus(f.writer).completed, 1);
+  assert.deepEqual(f.controller.filterSelection(f.writer, state, state.rows), []);
+});
+
+test("reconciliation after reload preserves partial failure without recording success", async t => {
+  memoryJournal(t);
+  const f = makeFixture({ rows: ["A"], network: () => partialReceipt() });
+  await f.app.queuePrompt();
+  const restored = makeFixture({ rows: ["A"] });
+  restored.api.getJobDetail = async () => ({ status: "completed" });
+  restored.controller.listBatches(restored.writer);
+  await flush();
+  const status = restored.controller.getStatus(restored.writer);
+  assert.equal(status.phase, "failed");
+  assert.equal(status.completed, 0);
+  assert.equal(status.failed, 1);
+  restored.writer.properties.loulanBatch.selection = { skipCompleted: true };
+  assert.equal(await restored.app.queuePrompt(), true);
+  assert.equal(restored.requests.length, 1);
+});
+
+test("pausing a request with a lost untracked receipt cannot replay it on resume", async () => {
+  let rejectPost, started;
+  const sending = new Promise(resolve => { started = resolve; });
+  const f = makeFixture({ rows: ["A", "B", "C"], network(i) {
+    if (i === 2) return new Promise((_, reject) => { rejectPost = reject; started(); });
+    return { prompt_id: "job-" + i, number: 1 };
+  } });
+  const submission = f.app.queuePrompt();
+  await sending;
+  f.controller.pause(f.writer);
+  rejectPost(new TypeError("offline"));
+  assert.equal(await submission, false);
+  const status = f.controller.getStatus(f.writer);
+  assert.equal(status.unknown, 1);
+  assert.equal(status.canResume, false);
+  assert.equal(status.canRetry, false);
+  f.controller.resume(f.writer);
+  await flush();
+  assert.deepEqual(f.requests.map(r => r.data.output[2].inputs.prompt), ["A", "B"]);
+});
+
+test("retry of a rejected first POST keeps the original seed and sequence after an edit", async () => {
+  for (const mode of ["increment", "fixed"]) {
+    const f = makeFixture({ mode, network(i) {
+      if (i === 1) throw Object.assign(new Error("invalid"), { status: 400 });
+      return { prompt_id: "job-" + i, number: 1 };
+    } });
+    assert.equal(await f.app.queuePrompt(), false);
+    f.seed.value = 88;
+    f.controller.retry(f.writer);
+    await flush();
+    assert.deepEqual(f.requests[0].data, f.requests[1].data);
+    assert.deepEqual(f.requests.map(r => r.data.output[3].inputs.seed), [4, 4, mode === "fixed" ? 4 : 5]);
+  }
+});
+
+test("a rejected first POST keeps its captured seed across reload", async t => {
+  memoryJournal(t);
+  const f = makeFixture({ network() { throw Object.assign(new Error("invalid"), { status: 400 }); } });
+  assert.equal(await f.app.queuePrompt(), false);
+  const restored = makeFixture();
+  restored.seed.value = 88;
+  restored.controller.listBatches(restored.writer);
+  await flush();
+  assert.equal(restored.controller.getStatus(restored.writer).canRetry, true);
+  restored.controller.retry(restored.writer);
+  await flush();
+  assert.deepEqual(restored.requests.map(r => r.data.output[3].inputs.seed), [4, 5]);
+});
+
 test("ComfyUI's delegated QueueSubmission sees only its own native compilation", async () => {
   const f = makeFixture({ delegated: true });
   assert.equal(await f.app.queuePrompt(0, 1), true);
   assert.equal(f.app.queueSubmission.app, f.app);
   assert.deepEqual(f.requests.map(r => r.data.output[2].inputs.prompt), ["A", "B"]);
   assert.deepEqual(f.requests.map(r => r.data.output[3].inputs.seed), [4, 5]);
+});
+
+test("a rewrapped QueueSubmission payload keeps its receipt but independent exports do not", async () => {
+  const f = makeFixture({ delegated: true, rewrap: true, afterCompile: async () => {
+    const other = await f.app.graphToPrompt();
+    await assert.rejects(f.api.queuePrompt(0, { ...other }), /Overlapping queue call/);
+  } });
+  assert.equal(await f.app.queuePrompt(0, 1, { queueNodeIds: ["4"] }), true);
+  assert.deepEqual(f.requests.map(r => r.data.output[2].inputs.prompt), ["A", "B"]);
+  for (const r of f.requests) {
+    assert.deepEqual(r.options.partialExecutionTargets, ["4"]);
+    assert.equal(JSON.stringify(r.data.workflow).includes("loulanBatch"), false);
+  }
 });
 
 test("a prior batch retains its own failed row and seed when a new batch starts", async () => {

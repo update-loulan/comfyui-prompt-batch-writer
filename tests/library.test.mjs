@@ -38,6 +38,19 @@ test("JSON and JSONL import the same structured prompts with the complete compos
   assert.throws(() => parseText('"ok"\n\n{malformed}', "errors.jsonl"), /line 3/);
 });
 
+test("structured captions take precedence over library wrapper fields", () => {
+  for (const extra of [{ rows: 2 }, { prompts: ["detail"] }]) {
+    const json = JSON.stringify({ high_level_description: "Teapot", style_description: "ink", ...extra });
+    for (const name of ["a.json", "a.jsonl"]) {
+      assert.deepEqual(parseText(json, name).rows.map(row => row.text), [json]);
+    }
+  }
+  for (const key of ["prompts", "rows"]) {
+    const json = JSON.stringify({ [key]: ["one", "two"] });
+    assert.deepEqual(parseText(json, "a.json").rows.map(row => row.text), ["one", "two"]);
+  }
+});
+
 test("JSONL export preserves selected order, trigger, multiline prompts and literal braces", () => {
   const state = normalizeState({
     rows: ["A\nB", { text: "disabled", enabled: false }, '{"prompt":"literal"}', "{plain}", "中文"],

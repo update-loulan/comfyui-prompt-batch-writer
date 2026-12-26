@@ -162,13 +162,16 @@ function* csvRecords(text) {
   }
 }
 
+function isStructuredPrompt(item) {
+  return item && typeof item === "object" && !Array.isArray(item) &&
+    ("high_level_description" in item || "compositional_deconstruction" in item || "style_description" in item);
+}
+
 function jsonPrompt(item, number) {
   if (typeof item === "string") return item;
   if (item && typeof item === "object" && !Array.isArray(item)) {
     // Keep the full composition even if a structured caption also has a text field.
-    const structured = "high_level_description" in item || "compositional_deconstruction" in item
-      || "style_description" in item;
-    if (!structured && textFields.some(key => typeof item[key] === "string")) return promptText(item);
+    if (!isStructuredPrompt(item) && textFields.some(key => typeof item[key] === "string")) return promptText(item);
     const hasText = value => typeof value === "string" ? !!value.trim()
       : value && typeof value === "object" && Object.values(value).some(hasText);
     if (hasText(item)) return JSON.stringify(item);
@@ -222,7 +225,7 @@ export function parseText(input, filename, { lines = false } = {}) {
     }
   } else if (extension === "json") {
     const data = JSON.parse(text);
-    const items = Array.isArray(data) ? data : data?.prompts ?? data?.rows ?? [data];
+    const items = Array.isArray(data) ? data : isStructuredPrompt(data) ? [data] : data?.prompts ?? data?.rows ?? [data];
     if (!Array.isArray(items)) throw new Error("Expected a prompt array in prompts or rows");
     items.forEach((item, i) => add(jsonPrompt(item, i + 1), i + 1, item?.enabled ?? data?.enabled?.[i]));
   } else if (extension === "jsonl") {

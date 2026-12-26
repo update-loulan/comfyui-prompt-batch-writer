@@ -223,6 +223,18 @@ function makePayload(run, item) {
   return payload;
 }
 
+// A job may run only its valid outputs. A success event for another output
+// does not prove that the branch using this prompt actually ran.
+function writerOutputRejected(run, response) {
+  if (response.error) return true;
+  const output = run.template.output;
+  return Object.values(response.node_errors ?? {}).some(error => {
+    const ids = error?.dependent_outputs;
+    if (!Array.isArray(ids) || !ids.length) return true;
+    return ids.some(id => !Object.hasOwn(output, id) || upstream(output, [id]).has(run.writerId));
+  });
+}
+
 // Progress changes per item; a large workflow and its prompts are written just once.
 // Local checkpoint keys include the server's base path, Comfy user and graph node.
 function openJournal() {
@@ -270,6 +282,7 @@ function serializeProgress(run) {
     id: run.id, key: run.key, createdAt: run.createdAt, language: run.language, phase: run.phase,
     total: run.total, submitted: run.submitted, completed: run.completed, attempts: run.attempts,
     skipped: run.skipped, unknown: run.unknown, cancelledFailures: run.cancelledFailures,
+    partialFailures: run.partialFailures, firstPrepared: run.firstPrepared,
     rejected: run.rejected, blocked: run.blocked, message: run.message, priority: run.priority,
     pending: [...run.pending], failedItems: [...run.failedItems], retryItems: [...run.retryItems],
     reservation: run.reservation, values: run.controls.map(c => c.value),
@@ -340,7 +353,7 @@ function status(run) {
   return { id: run.id, createdAt: run.createdAt, skipped: run.skipped, phase: run.phase,
     total: run.total, submitted: run.submitted, queued: run.pending.size - run.running.size,
     running: run.running.size, completed: run.completed,
-    failed: run.failedItems.size + Number(run.rejected), cancelled: run.cancelledFailures,
+    failed: run.failedItems.size + Number(run.rejected) + (run.partialFailures ?? 0), cancelled: run.cancelledFailures,
     attempts: run.attempts, unknown: run.unknown, recovering: !!run.recovering,
     canRetry: !!run.canRetry && !run.busy && !run.recovering,
     canResume: run.phase === "paused" && !run.recovering,
@@ -404,7 +417,7 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
 
   function settle(run, success) {
     if (["feeding", "paused"].includes(run.phase) && !hasWork(run)) run.phase = run.blocked ? "failed" : "submitted";
-    if (run.phase === "submitted" && run.pending.size === 0) run.phase = "done";
+    if (run.phase === "submitted" && run.pending.size === 0) run.phase = run.partialFailures ? "failed" : "done";
     run.canRetry = run.phase === "failed" && ((!run.blocked && run.submitted < run.total) || run.failedItems.size > 0);
     const saved = checkpoint(run, { success });
     if (finished(run)) {
@@ -600,7 +613,10 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
       const item = run.pending.get(id);
       run.pending.delete(id);
       run.running.delete(id);
-      if (kind === "completed") {
+      if (kind === "completed" && item.writerRejected) {
+        // Some outputs were accepted. Never auto-retry or deduplicate this row.
+        run.partialFailures = (run.partialFailures ?? 0) + 1;
+      } else if (kind === "completed") {
         run.completed++;
         const row = Math.floor(item.index / run.repeat);
         success = { row, digest: item.digest };
@@ -758,8 +774,13 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
     if (nativeData && !run.submitted) {
       for (const control of run.controls) {
         const { id, name } = control.keys[0];
-        control.value = nativeData.output[id]?.inputs?.[name] ?? control.value;
+        const current = nativeData.output[id]?.inputs?.[name] ?? control.value;
+        // Capture native before-queue changes once. A rejected first POST
+        // can be retried after the user has edited the live seed.
+        if (!run.firstPrepared) control.value = current;
+        else if (!Object.is(current, control.value)) control.detached = true;
       }
+      run.firstPrepared = true;
     }
     const retry = !!run.retryItems.size;
     const item = retry ? run.retryItems.values().next().value :
@@ -788,6 +809,9 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
       const response = nativeData ? await nativeApi.call(senderFor(api, reservation), number, payload, options)
         : await api.queuePrompt(number, payload, options);
       run.reservation = null;
+      // accepted() can synchronously consume a completion received before
+      // the HTTP response. Persist the same marker on pending items for reload.
+      if (response?.prompt_id) item.writerRejected = writerOutputRejected(run, response);
       accepted(run, response, item, retry);
       if (!retry) {
         const live = liveNodes(root());
@@ -847,7 +871,9 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
 
   api.queuePrompt = async function (number, data, options, ...args) {
     if (outbound.has(data)) return nativeApi.call(senderFor(api, outbound.get(data)), number, data, options, ...args);
-    const ctx = firstPayloads.get(data);
+    // QueueSubmission can rebuild the envelope as { ...compiled, output }.
+    // Match only the workflow object from this specific native compilation.
+    const ctx = firstPayloads.get(data?.workflow);
     if (ctx && ctx === firstCall && !ctx.called) {
       ctx.called = true;
       const run = ctx.run;
@@ -906,7 +932,7 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
         }
         if (name === "graphToPrompt") return async (...args) => {
           const data = await target.graphToPrompt(...args);
-          firstPayloads.set(data, ctx);
+          firstPayloads.set(data.workflow, ctx);
           return data;
         };
         return Reflect.get(target, name, target);
@@ -924,7 +950,7 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
       }
       if (initial) {
         for (const control of run.controls) {
-          if (!control.liveWidget) continue;
+          if (!control.liveWidget || control.detached) continue;
           control.lastLive = control.liveWidget.value;
           control.sync = true;
           if (!run.beforeMode) control.value = control.lastLive;
@@ -947,7 +973,11 @@ export function installBatchQueue(app, api, { getState, getSelection, notify = (
       if (error.uncertain && run.phase === "feeding") {
         run.phase = "paused";
         run.message = lang(run, "提交响应丢失，已按任务 ID 核对，请检查批次后继续。", "Lost receipt. Check the batch before continuing.");
-      } else if (run.phase !== "paused") stop(run, error, safeToRetry(error));
+      } else if (run.phase !== "paused" || (!error.uncertain && !safeToRetry(error))) {
+        // Pausing an in-flight POST must not turn a lost, untrackable
+        // receipt into a resumable cursor at the very same row.
+        stop(run, error, safeToRetry(error));
+      }
     } finally {
       run.busy = false;
       settle(run);
